@@ -494,7 +494,9 @@ def _commit_con(staging, staged, m):
     if _sha1(con_path) != info["sha1"]:
         raise ValueError(f"{con_path.name} has changed since it was split; re-split it first")
     target = con_path.parent / info["folder_name"]
-    if target.exists():
+    # A CON with no extension is often named exactly "Artist - Title", so the folder's name is the CON's own:
+    # that's fine, as the CON is moved out of the way before the folder takes its place.
+    if target.exists() and not target.samefile(con_path):
         raise ValueError(f"a folder named \"{target.name}\" already exists next to the CON file")
     building = target.with_name(target.name + TMP_SUFFIX)
     shutil.rmtree(building, ignore_errors=True)
@@ -535,18 +537,31 @@ def _commit_con(staging, staged, m):
 
 def _undo_con(staging, folder, record):
     original, backup = Path(record["con"]["original"]), Path(record["con"]["backup"])
-    if original.exists():
+    # the folder took the CON's own name (an extensionless CON named "Artist - Title"): it must go first
+    in_place = original.exists() and original.samefile(folder)
+    if original.exists() and not in_place:
         raise ValueError(f"{original.name} already exists again in the library; not overwriting it")
     if not backup.is_file():
         raise ValueError(f"the backed-up CON file is missing: {backup}")
-    shutil.move(str(backup), str(original))
     # the folder came from the CON, so chart backups from adding vocals later go too
-    for name in record["files"] + [b for b in record.get("chart_backups", {}).values() if b.endswith(".orig")]:
-        if Path(name).name == name:
-            (folder / name).unlink(missing_ok=True)
+    ours = {n for n in record["files"] + [b for b in record.get("chart_backups", {}).values() if b.endswith(".orig")]
+            if Path(n).name == n} | {RECORD_NAME}
+    if in_place:
+        extra = sorted(p.name for p in folder.iterdir() if p.name not in ours)
+        if extra:
+            raise ValueError(f"{folder.name} has files added since the commit ({', '.join(extra)}); move them out "
+                             "first, as the CON file goes back in the folder's place")
+    else:
+        shutil.move(str(backup), str(original))
+    for name in ours - {RECORD_NAME}:
+        (folder / name).unlink(missing_ok=True)
     (folder / RECORD_NAME).unlink()
-    with contextlib.suppress(OSError):
-        folder.rmdir()  # only removed if nothing else was added to it since
+    if in_place:
+        folder.rmdir()
+        shutil.move(str(backup), str(original))
+    else:
+        with contextlib.suppress(OSError):
+            folder.rmdir()  # only removed if nothing else was added to it since
     with contextlib.suppress(OSError):
         backup.parent.rmdir()
     with edit_state(staging) as state:
